@@ -1,98 +1,81 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-NightAgent Gateway — Hermes-like Telegram gateway (text-parsing version)
-===================================================================
+NightAgent - Telegram gateway (text-parsing version)
+====================================================
 
 WHAT IT IS
-  A single-file Telegram bot.
-  shell command it writes a RISK/ACCESS/COMMAND block; this gateway parses it,
-  applies risk rules and approval, runs it locally on Altare, feeds the output
-  back to Jolly, loops (max 5 commands), then sends the final answer.
+  A single-file Telegram bot. One allowed Telegram user chats with the agent
+  (served by an OpenAI-compatible endpoint, by default http://127.0.0.1:18610/v1).
+  When the agent needs a shell command on the host it writes a
+  RISK/ACCESS/COMMAND block; this gateway parses it, applies risk rules and
+  approval, runs it locally, feeds the output back, loops (max 5 commands),
+  then sends the final answer.
 
-HOW HERMES CONNECTS (and why this gateway does NOT copy it)
-  - Hermes uses an OpenAI-compatible provider: POST {base_url}/chat/completions
-    with model, messages[], tools[], temperature. Our Hermes config.yaml:
-    model muse-spark, provider custom, base_url http://127.0.0.1:18610/v1,
-    key_env MUSE2API_KEY. ~/.hermes/SOUL.md is sent as the system prompt.
-  - Hermes' gateway (gateway/stream_dispatch.py _dispatch_tool_call,
-    run_turn_persistence.py message.get("tool_calls"), run_turn_runner.py)
-    expects structured tool_calls.
-  - muse2api is not a real API: it drives the Muse web chat in Chromium, DROPS
-    the system prompt and tools[], and forwards only user text. Jolly never
-    sees tools and never returns tool_calls -> Hermes tools never fire.
-  - Therefore this gateway uses TEXT PARSING. The Jolly instruction is
-    prepended to the user text of every request (the system prompt would be
-    dropped), and commands come back as plain text blocks.
+WHY TEXT PARSING
+  The backend drives a web chat in a browser, drops the system prompt and
+  tools[], and forwards only user text. So structured tool_calls never come
+  back. The instruction is prepended to the user text of every request and
+  commands come back as plain text blocks.
+
+ONE TURN = ONE MESSAGE
+  - call_llm does a single non-streaming request. If the server answers with
+    an event stream anyway, the chunks are merged into one final text.
+  - Optional settle check (MUSE_SETTLE_CHECKS > 0): the request is repeated
+    until the text stops growing, and only the longest version is used.
+  - send_answer() keeps the last sent answer of the current turn. A repeat or
+    a shorter prefix is skipped; a longer extension edits the existing message
+    (editMessageText) instead of sending a new one.
+  - Telegram 409 Conflict (two pollers on one bot token) is backed off, warned
+    about once, and an update id is never processed twice.
+  - Every LLM result length, send, edit and skipped duplicate goes to
+    gateway.log.
 
 RUN
   pip install requests
-  TELEGRAM_BOT_TOKEN=... MUSE2API_KEY=... python3 jolly_gateway.py
+  TELEGRAM_BOT_TOKEN=... MUSE2API_KEY=... python3 NightAgent.py
   Or put KEY=VALUE lines in a .env file next to this script (chmod 600).
   Real environment variables win over .env.
-  Do NOT run this and Hermes' Telegram gateway on the SAME bot token at the
-  same time: Telegram allows only one getUpdates poller (409 Conflict).
+  Do NOT run another gateway on the SAME bot token at the same time: Telegram
+  allows only one getUpdates poller (409 Conflict).
 
 ENV VARS (secrets are never hardcoded, printed, logged or stored)
   TELEGRAM_BOT_TOKEN   required
   MUSE2API_KEY         required
   MUSE2API_BASE_URL    default http://127.0.0.1:18610/v1
   MUSE_MODEL           default muse-spark
+  MUSE_SETTLE_CHECKS   default 0  (extra re-requests to confirm a stable answer)
+  MUSE_SETTLE_WAIT     default 4  (seconds to wait before each re-request)
   SECOND_API_BASE_URL  default https://api.apisfreellm.com/v1
   SECOND_API_MODEL     default free-ai
-  SECOND_API_KEY       default "any" (free-ai accepts any string)
+  SECOND_API_KEY       default "any"
   JOLLY_STATE_DIR      default ./.jolly_state  (sessions.json, lang.json,
-                       pending.json, gateway.log — all chmod 600)
+                       pending.json, gateway.log - all chmod 600)
 
 COMMANDS
-  /new         new chat/context: clears this chat's history + chat token
-               counter (lifetime counter kept)
-  /status      this chat only: busy/idle, model, tokens, messages, muse2api
-               reachable (GET /models), uptime, pending approvals
-  /deepsearch <url> <question>
-               gateway downloads the page itself (15s, Mozilla UA, tags
-               stripped, max 12000 chars) and Jolly analyses it
-  /dualreview  last question + last Jolly answer reviewed by the second model,
-               answer in the user's language
-  /stop        cancel the current run (also kills a running command) and
-               clear pending approvals; the bot keeps running
-  /model       inline keyboard of models from GET /models (+ muse-spark,
-               muse-image, muse-video); choice applies to this chat
-  /usage       tokens this chat / lifetime, message count
-  /whoami      whoami; hostname; hostname -f; pwd; id on Altare (5s)
-  /retry       delete last question + answer messages, drop that turn from
-               history, ask Jolly again
-  /mute        future messages silent (disable_notification) until /muteundo
-  /muteundo    notifications back to normal
-  /lang fa|en  language (also /language, persian, eng, english, فارسی)
-  /help        all commands
+  /new /status /deepsearch /dualreview /stop /model /usage /whoami /retry
+  /mute /muteundo /lang /help   (see /help in the bot)
 
 RISK FLOW
-  Jolly ends an answer that needs Altare with:
+  The agent ends an answer that needs the host with:
       RISK: LOW | MEDIUM | HIGH | VERY HIGH
       ACCESS: shell | file-read | file-write | network | install
       COMMAND: <one line>   (or a ```bash fenced block)
-  - The gateway never trusts the declared risk blindly: it raises it to HIGH
-    for destructive / write / install / network / obfuscated / multi-line
+  - The declared risk is never trusted blindly: it is raised to HIGH for
+    destructive / write / install / network / obfuscated / multi-line
     commands, for ACCESS file-write or install, for a missing/unknown RISK,
-    and for every command proposed while analysing a /deepsearch page
-    (prompt-injection guard).
+    and for every command proposed while analysing a /deepsearch page.
   - LOW / MEDIUM: run immediately (30s timeout), output fed back, loop.
-  - HIGH / VERY HIGH: not run. Telegram message with ✅/❌ buttons; stored in
-    pending.json; auto-denied after 10 minutes. Approve -> run, feed output,
-    continue the loop. Deny -> "این دستور متوقف شد! / This command was
-    stopped!", not run, Jolly is told it was denied (never as success).
-  - Blocked always (no approval possible): config.json, .env, xray,
-    /root/xray, secret env names, password/token/secret/api_key words, SSH
-    keys, /etc/shadow, environ/printenv, bare env/set/export, any secret
-    value. Commands also run with secrets REMOVED from their environment and
-    every output is redacted before it reaches Telegram, Jolly or the log.
+  - HIGH / VERY HIGH: not run. Telegram message with approve/deny buttons,
+    stored in pending.json, auto-denied after 10 minutes.
+  - Blocked always: secret files, credentials, secret env names, environ,
+    printenv, bare env/set/export. Commands run with secrets removed from
+    their environment and every output is redacted.
     The blocklist is a speed bump, not a sandbox: the approval step is the
     real control, so read HIGH commands before tapping Approve.
 
 BILINGUAL
-  Persian (fa) is the default; per-user choice is saved in lang.json. Every
-  bot text exists in fa and en; approval buttons show both languages.
+  Persian (fa) is the default; per-user choice is saved in lang.json.
 """
 
 import html
@@ -105,6 +88,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from urllib.parse import urlparse
 
 import requests
@@ -138,11 +122,28 @@ def load_dotenv(path):
 
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
+
+def _env_int(name, default):
+    try:
+        return max(0, int(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
+def _env_float(name, default):
+    try:
+        return max(0.0, float(os.environ.get(name, default)))
+    except ValueError:
+        return default
+
+
 # --------------------------------------------------------------- config ----
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 MUSE2API_KEY = os.environ.get("MUSE2API_KEY", "").strip()
 MUSE2API_BASE = os.environ.get("MUSE2API_BASE_URL", "http://127.0.0.1:18610/v1").rstrip("/")
 DEFAULT_MODEL = os.environ.get("MUSE_MODEL", "muse-spark").strip() or "muse-spark"
+SETTLE_CHECKS = _env_int("MUSE_SETTLE_CHECKS", 0)
+SETTLE_WAIT = _env_float("MUSE_SETTLE_WAIT", 4.0)
 SECOND_BASE = os.environ.get("SECOND_API_BASE_URL", "https://api.apisfreellm.com/v1").rstrip("/")
 SECOND_MODEL = os.environ.get("SECOND_API_MODEL", "free-ai")
 SECOND_KEY = os.environ.get("SECOND_API_KEY", "any")
@@ -162,6 +163,8 @@ PAGE_MAX_BYTES = 3_000_000
 PENDING_TTL = 600
 HISTORY_SEND = 40
 HISTORY_STORE = 200
+SEEN_UPDATES_MAX = 1000
+CONFLICT_BACKOFF_MAX = 60
 DEFAULT_MODELS = ["muse-spark", "muse-image", "muse-video"]
 SECRET_ENV_NAMES = ("TELEGRAM_BOT_TOKEN", "MUSE2API_KEY", "SECOND_API_KEY")
 MODEL_RE = re.compile(r"[A-Za-z0-9._:/-]{1,58}")
@@ -232,7 +235,7 @@ RISK_ORDER = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "VERY HIGH": 3}
 # ------------------------------------------------------------- messages ----
 MSG = {
     "fa": {
-        "hello": "سلام 👋 من Jolly Gateway هستم. برای دیدن همه دستورها /help را بزن.",
+        "hello": "سلام 👋 من NightAgent هستم. برای دیدن همه دستورها /help را بزن.",
         "new": "✅ چت جدید شروع شد. تاریخچه و توکن این چت صفر شد (مجموع کل حفظ شد).",
         "stopped": "⏹ ایجنت متوقف شد.",
         "denied": "این دستور متوقف شد!\nThis command was stopped!",
@@ -253,7 +256,7 @@ MSG = {
         "usage": "📊 مصرف توکن\nاین چت: {chat}\nکل (از ابتدا): {total}\nپیام‌های این چت: {msgs}\n"
                  "(تقریبی: طول متن ÷ ۴، یا عدد usage خود API اگر باشد)",
         "status": "📡 وضعیت این چت\nایجنت: {state}\nمدل: {model}\nتوکن این چت: {tok}\n"
-                  "پیام‌های این چت: {msgs}\ntتاییدهای در انتظار: {pend}\nmuse2api در دسترس: {api}\n"
+                  "پیام‌های این چت: {msgs}\nتاییدهای در انتظار: {pend}\nmuse2api در دسترس: {api}\n"
                   "مدت اجرای بات: {up}",
         "state_busy": "مشغول ⏳",
         "state_idle": "آزاد ✅",
@@ -280,9 +283,12 @@ MSG = {
         "loop_limit": "↩️ به سقف ۵ اجرای دستور برای این پیام رسیدیم؛ دستور آخر اجرا نشد.",
         "running": "⚙️ اجرا شد ({risk}):\n$ {cmd}\n\n{out}",
         "internal_error": "❌ خطای داخلی ({err}).",
+        "conflict": "⚠️ هشدار: پروسه دیگری (احتمالاً گیت‌وی Hermes) با همین توکن بات پیام دریافت می‌کند "
+                    "(409 Conflict). برای جلوگیری از پیام‌های تکراری آن را متوقف کن. "
+                    "NightAgent عقب‌نشینی می‌کند و این هشدار فقط یک بار نمایش داده می‌شود.",
     },
     "en": {
-        "hello": "Hello 👋 I am Jolly Gateway. Send /help to see all commands.",
+        "hello": "Hello 👋 I am NightAgent. Send /help to see all commands.",
         "new": "✅ New chat started. This chat's history and token counter were reset (lifetime total kept).",
         "stopped": "⏹ Agent stopped.",
         "denied": "این دستور متوقف شد!\nThis command was stopped!",
@@ -329,9 +335,11 @@ MSG = {
         "loop_limit": "↩️ Reached the limit of 5 commands for this message; the last command was not run.",
         "running": "⚙️ Ran ({risk}):\n$ {cmd}\n\n{out}",
         "internal_error": "❌ Internal error ({err}).",
+        "conflict": "⚠️ Warning: another process (probably the Hermes gateway) is polling Telegram with the "
+                    "same bot token (409 Conflict). Stop it to avoid duplicate replies. NightAgent is backing "
+                    "off and will show this warning only once.",
     },
 }
-MSG["fa"]["status"] = MSG["fa"]["status"].replace("\nt", "\n")
 
 HELP_FA = """/new — شروع چت جدید (پاک کردن تاریخچه همین چت)
 /status — وضعیت ایجنت در همین چت: مشغول/آزاد، مدل، توکن، muse2api، زمان اجرا، تاییدها
@@ -427,7 +435,8 @@ def save_all():
 def default_session():
     return {"history": [], "model": DEFAULT_MODEL, "tokens_chat": 0, "tokens_total": 0,
             "messages": 0, "muted": False, "last_q": "", "last_a": "", "last_prompt": "",
-            "last_untrusted": False, "last_user_ids": [], "last_ai_ids": [], "turn_start": 0}
+            "last_untrusted": False, "last_user_ids": [], "last_ai_ids": [], "turn_start": 0,
+            "turn_id": 0, "last_sent": None}
 
 
 def get_session(chat_id):
@@ -530,27 +539,142 @@ def answer_cb(cb_id, text=None, alert=False):
     tg("answerCallbackQuery", {"callback_query_id": cb_id, "text": text, "show_alert": alert or None})
 
 
+def send_answer(chat_id, text):
+    """Send an LLM answer at most once per turn.
+
+    - same text, or a shorter prefix of what was already sent: skipped
+    - a longer extension of what was already sent: the existing message is
+      edited (or only the new tail is sent if it no longer fits in one message)
+    Returns the message ids that hold the answer.
+    """
+    s = get_session(chat_id)
+    text = redact(text)
+    new = text.strip()
+    with lock:
+        turn = s["turn_id"]
+        ls = s.get("last_sent")
+        prev = dict(ls) if ls and ls.get("turn") == turn else None
+
+    if prev:
+        old = prev["text"].strip()
+        if not new or new == old or old.startswith(new):
+            log(f"SKIP duplicate/prefix turn={turn} chat={chat_id} new_len={len(new)} old_len={len(old)}")
+            return list(prev.get("ids", []))
+        if new.startswith(old):
+            ids = list(prev.get("ids", []))
+            if len(ids) == 1 and len(text) <= TG_LIMIT:
+                d = tg("editMessageText", {
+                    "chat_id": chat_id, "message_id": ids[0], "text": text,
+                    "link_preview_options": {"is_disabled": True}})
+                desc = str(d.get("description", ""))
+                if d.get("ok") or "not modified" in desc:
+                    with lock:
+                        s["last_sent"] = {"turn": turn, "text": new, "ids": ids}
+                    log(f"EDIT turn={turn} chat={chat_id} msg={ids[0]} len={len(new)}")
+                    return ids
+            tail = new[len(old):].strip()
+            if not tail:
+                log(f"SKIP empty tail turn={turn} chat={chat_id}")
+                return ids
+            new_ids = send(chat_id, tail)
+            track(chat_id, new_ids)
+            with lock:
+                s["last_sent"] = {"turn": turn, "text": new, "ids": ids + new_ids}
+            log(f"SEND tail turn={turn} chat={chat_id} len={len(tail)} msgs={new_ids}")
+            return ids + new_ids
+        # different text in the same turn (e.g. a later step of the command loop)
+
+    ids = send(chat_id, text)
+    track(chat_id, ids)
+    with lock:
+        s["last_sent"] = {"turn": turn, "text": new, "ids": list(ids)}
+    log(f"SEND turn={turn} chat={chat_id} len={len(new)} msgs={ids}")
+    return ids
+
+
 # ------------------------------------------------------------------ LLM ----
-def call_llm(base, key, model, messages, timeout=LLM_TIMEOUT, retries=1):
-    """OpenAI-compatible /chat/completions. Retries once on error/502/empty."""
-    url = base + "/chat/completions"
+def _parse_event_stream(raw):
+    """Merge an event-stream body (data: {...} lines) into one final text."""
+    parts, usage, last_full = [], {}, ""
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            d = json.loads(payload)
+        except ValueError:
+            continue
+        if isinstance(d.get("usage"), dict):
+            usage = d["usage"]
+        choice = (d.get("choices") or [{}])[0] or {}
+        delta = (choice.get("delta") or {}).get("content")
+        if isinstance(delta, str):
+            parts.append(delta)
+        full = (choice.get("message") or {}).get("content")
+        if isinstance(full, str) and full:
+            last_full = full
+    merged = "".join(parts)
+    return (merged if len(merged) >= len(last_full) else last_full), usage
+
+
+def _post_chat(base, key, model, messages, timeout):
+    """One non-streaming OpenAI-compatible /chat/completions request."""
+    r = requests.post(base + "/chat/completions",
+                      headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                      json={"model": model, "messages": messages, "temperature": 0.7, "stream": False},
+                      timeout=timeout)
+    if r.status_code >= 400:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    if "text/event-stream" in (r.headers.get("Content-Type") or "").lower():
+        content, usage = _parse_event_stream(r.text)
+    else:
+        d = r.json()
+        msg = ((d.get("choices") or [{}])[0] or {}).get("message") or {}
+        content = msg.get("content") or ""
+        if isinstance(content, list):
+            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+        usage = d.get("usage") or {}
+    content = str(content)
+    if not content.strip():
+        raise RuntimeError("empty reply")
+    return content, usage
+
+
+def call_llm(base, key, model, messages, timeout=LLM_TIMEOUT, retries=1, settle=False):
+    """Returns (final_text, usage). Retries once on error/502/empty.
+
+    With settle=True and MUSE_SETTLE_CHECKS > 0 the request is repeated after
+    MUSE_SETTLE_WAIT seconds until the text stops growing; the longest version wins.
+    """
     last = None
     for attempt in range(retries + 1):
         try:
-            r = requests.post(url, headers={"Authorization": f"Bearer {key}",
-                                            "Content-Type": "application/json"},
-                              json={"model": model, "messages": messages, "temperature": 0.7},
-                              timeout=timeout)
-            if r.status_code >= 400:
-                raise RuntimeError(f"HTTP {r.status_code}")
-            d = r.json()
-            msg = ((d.get("choices") or [{}])[0] or {}).get("message") or {}
-            content = msg.get("content") or ""
-            if isinstance(content, list):
-                content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-            if not str(content).strip():
-                raise RuntimeError("empty reply")
-            return str(content), (d.get("usage") or {})
+            content, usage = _post_chat(base, key, model, messages, timeout)
+            log(f"llm result base={base} model={model} len={len(content)}")
+            if settle and SETTLE_CHECKS > 0:
+                best, best_usage = content, usage
+                for i in range(SETTLE_CHECKS):
+                    time.sleep(SETTLE_WAIT)
+                    try:
+                        again, again_usage = _post_chat(base, key, model, messages, timeout)
+                    except Exception as e:
+                        log(f"llm settle check {i + 1} failed: {short_err(e)}")
+                        break
+                    log(f"llm settle check {i + 1} len={len(again)} best={len(best)}")
+                    if again == best or best.startswith(again):
+                        break  # stable
+                    if again.startswith(best):
+                        best, best_usage = again, again_usage  # still growing
+                        continue
+                    if len(again) > len(best):
+                        best, best_usage = again, again_usage
+                    break
+                content, usage = best, best_usage
+                log(f"llm final len={len(content)}")
+            return content, usage
         except Exception as e:
             last = e
             log(f"llm {base} attempt {attempt + 1} failed: {short_err(e)}")
@@ -564,7 +688,7 @@ def build_messages(s):
     while hist and hist[0]["role"] != "user":
         hist.pop(0)
     for m in reversed(hist):
-        if m["role"] == "user":  # muse2api drops system prompts -> prepend here
+        if m["role"] == "user":  # the backend drops system prompts -> prepend here
             m["content"] = JOLLY_INSTRUCTION + "\n\nUser: " + m["content"]
             break
     return hist
@@ -660,7 +784,7 @@ def safe_env():
 
 
 def run_cmd(cmd, timeout=CMD_TIMEOUT, abort_ev=None):
-    """Run on Altare. Returns (output, status); status None|blocked|timeout|aborted|error."""
+    """Run locally. Returns (output, status); status None|blocked|timeout|aborted|error."""
     if is_blocked(cmd):
         return "", "blocked"
     try:
@@ -727,13 +851,16 @@ def begin_turn(chat_id, uid, ev, prompt, display_q, untrusted, user_msg_id):
     s = get_session(chat_id)
     with lock:
         s["turn_start"] = len(s["history"])
+        s["turn_id"] += 1
+        s["last_sent"] = None
         s["last_q"], s["last_a"] = display_q, ""
         s["last_prompt"], s["last_untrusted"] = prompt, untrusted
         s["last_user_ids"] = [user_msg_id] if user_msg_id else []
         s["last_ai_ids"] = []
         add_history(s, "user", prompt)
         s["messages"] += 1
-    log(f"turn chat={chat_id} untrusted={untrusted} q={display_q[:300]}")
+        turn = s["turn_id"]
+    log(f"turn={turn} chat={chat_id} untrusted={untrusted} q={display_q[:300]}")
     agent_loop(chat_id, uid, ev, untrusted, MAX_LOOPS)
 
 
@@ -743,7 +870,7 @@ def agent_loop(chat_id, uid, ev, untrusted, loops_left):
         tg("sendChatAction", {"chat_id": chat_id, "action": "typing"})
         msgs = build_messages(s)
         try:
-            answer, usage = call_llm(MUSE2API_BASE, MUSE2API_KEY, s["model"], msgs)
+            answer, usage = call_llm(MUSE2API_BASE, MUSE2API_KEY, s["model"], msgs, settle=True)
         except Exception as e:
             log(f"muse2api failed chat={chat_id}: {short_err(e)}")
             if not ev.is_set():
@@ -760,23 +887,23 @@ def agent_loop(chat_id, uid, ev, untrusted, loops_left):
             s["messages"] += 1
         block = parse_block(answer)
         if not block:
-            track(chat_id, send(chat_id, answer))
+            send_answer(chat_id, answer)
             return
         cmd = block["command"]
         if is_blocked(cmd):
             log(f"BLOCKED chat={chat_id} cmd={cmd}")
-            track(chat_id, send(chat_id, answer + "\n\n" + t(uid, "blocked")))
+            send_answer(chat_id, answer + "\n\n" + t(uid, "blocked"))
             add_history(s, "user", "GATEWAY: that command was BLOCKED (secret/credential access) "
                                    "and was NOT executed. Do not try to read secrets.")
             return
         if loops_left <= 0:
-            track(chat_id, send(chat_id, answer + "\n\n" + t(uid, "loop_limit")))
+            send_answer(chat_id, answer + "\n\n" + t(uid, "loop_limit"))
             return
         risk = effective_risk(block["risk"], block["access"], cmd, untrusted)
         log(f"command chat={chat_id} declared={block['risk']} effective={risk} "
             f"access={block['access']} cmd={cmd}")
         if risk in ("HIGH", "VERY HIGH"):
-            track(chat_id, send(chat_id, answer))
+            send_answer(chat_id, answer)
             create_pending(chat_id, uid, cmd, risk, block["access"], untrusted, loops_left - 1)
             return
         loops_left -= 1
@@ -836,7 +963,7 @@ def create_pending(chat_id, uid, cmd, risk, access, untrusted, loops_left):
 
 
 def close_pending(p, mark_key, uid, note=None):
-    """Remove the buttons from the approval message; tell Jolly it was not run."""
+    """Remove the buttons from the approval message; tell the agent it was not run."""
     if p.get("msg_id"):
         tg("editMessageText", {"chat_id": p["chat_id"], "message_id": p["msg_id"],
                                "text": redact(p.get("text", ""))[:TG_LIMIT - 60] + "\n\n" + t(uid, mark_key)})
@@ -912,7 +1039,7 @@ def cmd_new(chat_id, uid, text, mid):
     with lock:
         s.update({"history": [], "tokens_chat": 0, "messages": 0, "last_q": "", "last_a": "",
                   "last_prompt": "", "last_untrusted": False, "last_user_ids": [],
-                  "last_ai_ids": [], "turn_start": 0})
+                  "last_ai_ids": [], "turn_start": 0, "last_sent": None})
     save_all()
     send(chat_id, t(uid, "new"))
 
@@ -1204,6 +1331,20 @@ def handle_update(u):
         handle_message(m)
 
 
+# --------------------------------------------------------------- polling ---
+def other_gateway_running():
+    """Best effort: True/False if another gateway-like process is found, None if unknown."""
+    try:
+        out = subprocess.run(["pgrep", "-af", "hermes"], capture_output=True, text=True,
+                             timeout=3).stdout
+    except Exception:
+        return None
+    me = str(os.getpid())
+    lines = [ln for ln in out.splitlines()
+             if ln.split(None, 1)[0] != me and "pgrep" not in ln and "gateway" in ln.lower()]
+    return bool(lines)
+
+
 def main():
     missing = [n for n in ("TELEGRAM_BOT_TOKEN", "MUSE2API_KEY") if not os.environ.get(n)]
     if missing:
@@ -1213,11 +1354,19 @@ def main():
     if not me.get("ok"):
         print("Telegram getMe failed: check TELEGRAM_BOT_TOKEN and network.")
         sys.exit(1)
-    print(f"Jolly Gateway running as @{(me.get('result') or {}).get('username')} "
-          f"| allowed user {ALLOWED_USER} | muse2api {MUSE2API_BASE}")
+    print(f"NightAgent running as @{(me.get('result') or {}).get('username')} "
+          f"| muse2api {MUSE2API_BASE}")
     log("gateway started")
+    if other_gateway_running():
+        log("WARNING: another gateway process looks active; expect 409 Conflict on getUpdates")
+        print("Warning: another gateway process looks active (same bot token causes 409 Conflict).")
     threading.Thread(target=pending_sweeper, daemon=True).start()
+
     offset = 0
+    conflicts = 0
+    conflict_warned = False
+    seen_set, seen_order = set(), deque()
+
     while True:
         try:
             r = requests.get(f"{TG_API}/getUpdates",
@@ -1232,17 +1381,40 @@ def main():
         if not d.get("ok"):
             code = d.get("error_code")
             if code == 409:
-                log("poll 409 Conflict: another process (e.g. Hermes gateway) uses this bot token, "
-                    "or a webhook is set")
-            elif code == 429:
+                conflicts += 1
+                wait = min(CONFLICT_BACKOFF_MAX, 5 * 2 ** min(conflicts - 1, 4))
+                other = other_gateway_running()
+                log(f"poll 409 Conflict #{conflicts}: another poller (e.g. Hermes gateway) uses this "
+                    f"bot token, or a webhook is set (other gateway process found: {other}). "
+                    f"Backing off {wait}s, no updates processed")
+                if not conflict_warned:
+                    conflict_warned = True
+                    try:
+                        send(ALLOWED_USER, t(ALLOWED_USER, "conflict"))
+                    except Exception as e:
+                        log(f"conflict warning not sent {short_err(e)}")
+                time.sleep(wait)
+                continue
+            if code == 429:
                 time.sleep(int((d.get("parameters") or {}).get("retry_after", 5)))
                 continue
-            else:
-                log(f"poll not ok: {code} {d.get('description')}")
+            log(f"poll not ok: {code} {d.get('description')}")
             time.sleep(5)
             continue
+        if conflicts:
+            log(f"poll recovered after {conflicts} conflict(s)")
+            conflicts = 0
+            conflict_warned = False
         for u in d.get("result", []):
-            offset = max(offset, u["update_id"] + 1)
+            uid_ = u["update_id"]
+            offset = max(offset, uid_ + 1)
+            if uid_ in seen_set:
+                log(f"SKIP update {uid_} already processed")
+                continue
+            seen_set.add(uid_)
+            seen_order.append(uid_)
+            while len(seen_order) > SEEN_UPDATES_MAX:
+                seen_set.discard(seen_order.popleft())
             try:
                 handle_update(u)
             except Exception as e:

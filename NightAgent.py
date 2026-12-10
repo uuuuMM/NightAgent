@@ -5,9 +5,7 @@ NightAgent Gateway — Hermes-like Telegram gateway (text-parsing version)
 ===================================================================
 
 WHAT IT IS
-  A single-file Telegram bot for Altare (mysandbox, Amsterdam, root user).
-  The only allowed Telegram user (5967788164) chats with Jolly (Muse Spark,
-  served by muse2api on http://127.0.0.1:18610/v1). When Jolly needs an Altare
+  A single-file Telegram bot.
   shell command it writes a RISK/ACCESS/COMMAND block; this gateway parses it,
   applies risk rules and approval, runs it locally on Altare, feeds the output
   back to Jolly, loops (max 5 commands), then sends the final answer.
